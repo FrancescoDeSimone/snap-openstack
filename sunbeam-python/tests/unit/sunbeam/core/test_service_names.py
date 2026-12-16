@@ -1,34 +1,58 @@
 # SPDX-FileCopyrightText: 2026 - Canonical Ltd
 # SPDX-License-Identifier: Apache-2.0
 
-from sunbeam.core.service_names import (
-    APPLICATION_ALIASES,
-    SERVICE_ALIASES,
-    display_name,
-    resolve_service,
-)
+from sunbeam.core import service_names as sn
 
 
-def test_resolve_service_alias():
-    assert resolve_service("compute") == "nova"
+class TestResolveService:
+    def test_resolves_curated_alias(self):
+        assert sn.resolve_service("compute") == "nova"
+        assert sn.resolve_service("network") == "neutron"
+        assert sn.resolve_service("image") == "glance"
+
+    def test_raw_application_name_passthrough(self):
+        assert sn.resolve_service("glance") == "glance"
+        assert sn.resolve_service("myonecloud") == "myonecloud"
 
 
-def test_resolve_service_application_name_is_kept():
-    assert resolve_service("nova") == "nova"
+class TestServiceAlias:
+    def test_alias_for_application(self):
+        assert sn.service_alias("nova") == "compute"
+        assert sn.service_alias("glance") == "image"
+
+    def test_none_for_unknown_application(self):
+        assert sn.service_alias("myonecloud") is None
 
 
-def test_resolve_service_unknown_name_is_kept():
-    assert resolve_service("gnocchi") == "gnocchi"
-    assert resolve_service("nope") == "nope"
+class TestDisplayName:
+    def test_alias_with_application(self):
+        assert sn.display_name("nova") == "compute (nova)"
+
+    def test_bare_application_when_unknown(self):
+        assert sn.display_name("myonecloud") == "myonecloud"
 
 
-def test_display_name_known_application():
-    assert display_name("nova") == "compute"
-
-
-def test_display_name_unknown_application_is_kept():
-    assert display_name("gnocchi") == "gnocchi"
-
-
-def test_aliases_are_unique():
-    assert len(APPLICATION_ALIASES) == len(SERVICE_ALIASES)
+class TestCoverage:
+    def test_covers_the_api_charms(self):
+        """The curated aliases cover the 18 API charms' application names."""
+        apps = {
+            "aodh",
+            "barbican",
+            "cinder",
+            "cloudkitty",
+            "designate",
+            "glance",
+            "gnocchi",
+            "heat",
+            "ironic",
+            "keystone",
+            "magnum",
+            "manila",
+            "masakari",
+            "neutron",
+            "nova",
+            "octavia",
+            "placement",
+            "watcher",
+        }
+        assert apps.issubset(set(sn.SERVICE_ALIASES.values()))

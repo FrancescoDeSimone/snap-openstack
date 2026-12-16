@@ -9,8 +9,8 @@ import pytest
 from packaging.version import Version
 
 from sunbeam.clusterd.service import ConfigItemNotFoundException
-from sunbeam.core.config_overrides import ConfigOverridesError
 from sunbeam.core.manifest import FeatureManifest, Manifest
+from sunbeam.core.policy_overrides import ConfigOverridesError
 from sunbeam.feature_manager import FeatureManager
 from sunbeam.features.interface.v1.base import (
     BaseFeature,
@@ -639,7 +639,7 @@ class TestEnableDisableFeature:
         mocker.patch(
             "sunbeam.features.interface.v1.base.check_stale_overrides",
             side_effect=ConfigOverridesError(
-                "service override validation failed for: glance"
+                "policy override validation failed for: glance"
             ),
         )
 

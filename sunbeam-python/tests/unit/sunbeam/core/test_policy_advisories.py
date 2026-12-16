@@ -1,36 +1,49 @@
 # SPDX-FileCopyrightText: 2026 - Canonical Ltd
 # SPDX-License-Identifier: Apache-2.0
 
-from sunbeam.core.policy_advisories import advisories_for
+from io import StringIO
+
+from rich.console import Console
+
+from sunbeam.core import policy_advisories as pa
 
 
-def test_known_rule_returns_impact_note():
-    assert advisories_for("neutron", "create_subnet: role:admin\n") == [
-        "create_subnet: affects instances, routers, CaaS clusters and load "
-        "balancers, which all need a subnet"
-    ]
+class TestAdvisoriesFor:
+    def test_neutron(self):
+        lines = pa.advisories_for("network")
+        assert lines
+        assert any("create_subnet" in line for line in lines)
+
+    def test_glance(self):
+        assert pa.advisories_for("image")
+
+    def test_nova(self):
+        assert pa.advisories_for("compute")
+
+    def test_raw_application_name(self):
+        assert pa.advisories_for("neutron") == pa.advisories_for("network")
+
+    def test_unknown_service_is_empty(self):
+        assert pa.advisories_for("swift") == ()
+        assert pa.advisories_for("myonecloud") == ()
 
 
-def test_comment_only_policy_has_no_note():
-    assert advisories_for("neutron", "# only a comment\n") == []
+class TestPrintAdvisories:
+    def _console(self) -> Console:
+        return Console(file=StringIO(), force_terminal=False, width=200)
 
+    def test_prints_each_line(self):
+        console = self._console()
 
-def test_unparseable_policy_has_no_note():
-    assert advisories_for("neutron", "not yaml: [\n") == []
+        pa.print_advisories(console, "network")
 
+        output = console.file.getvalue()
+        assert "advisory:" in output
+        assert "create_subnet" in output
 
-def test_rule_known_for_another_application_has_no_note():
-    assert advisories_for("glance", "create_subnet: role:admin\n") == []
+    def test_silent_without_advisories(self):
+        console = self._console()
 
+        pa.print_advisories(console, "swift")
 
-def test_nova_server_create_returns_one_note():
-    notes = advisories_for("nova", "os_compute_api:servers:create: role:admin\n")
-
-    assert len(notes) == 1
-    assert notes[0].startswith("os_compute_api:servers:create: affects ")
-
-
-def test_repeated_rule_is_not_duplicated():
-    text = "create_subnet: role:admin\ncreate_subnet: role:reader\n"
-
-    assert len(advisories_for("neutron", text)) == 1
+        assert console.file.getvalue() == ""

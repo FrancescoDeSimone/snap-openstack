@@ -1,64 +1,46 @@
 # SPDX-FileCopyrightText: 2026 - Canonical Ltd
 # SPDX-License-Identifier: Apache-2.0
+"""Policy impact advisories for services with sharp policy edges.
 
-"""Which functionality a well known oslo.policy rule affects."""
+A policy override can lock operators out of a service or hide resources.
+The advisories warn about the sharpest ones before an override is applied
+and when it is shown.  Text is data-driven: keyed by Juju application name.
+"""
 
-import yaml
+from typing import TYPE_CHECKING
 
-RULE_IMPACT: dict[str, dict[str, str]] = {
-    "neutron": {
-        "create_network": (
-            "instances, routers, CaaS clusters and load balancers, "
-            "which all need a network"
-        ),
-        "create_subnet": (
-            "instances, routers, CaaS clusters and load balancers, "
-            "which all need a subnet"
-        ),
-        "create_subnetpool": (
-            "subnets carved from an address pool, used by the same services"
-        ),
-        "create_port": "interface attachment for instances, routers and load balancers",
-        "create_port:fixed_ips": (
-            "interface attachment on a fixed IP for instances, routers "
-            "and load balancers"
-        ),
-        "create_floatingip": "external reachability of instances and load balancers",
-    },
-    "glance": {
-        "get_image": (
-            "single image visibility, which instance and CaaS cluster launches read"
-        ),
-        "get_images": "image listing, which instance and CaaS cluster launches read",
-    },
-    "nova": {
-        "os_compute_api:servers:create": (
-            "instance creation, called by CaaS clusters and every automation"
-        ),
-        "os_compute_api:servers:index": "instance listing for project members",
-        "os_compute_api:servers:detail": "instance detail listing for project members",
-        "os_compute_api:servers:show": (
-            "instance lookup by project members and operators"
-        ),
-    },
+from sunbeam.core.service_names import resolve_service
+
+if TYPE_CHECKING:
+    from rich.console import Console
+
+_ADVISORIES: dict[str, tuple[str, ...]] = {
+    "neutron": (
+        "Restricting create_subnet to role:admin stops tenant projects from "
+        "creating subnets.",
+        "Restricting rule creation or deletion to admin limits tenant "
+        "self-service security groups.",
+    ),
+    "glance": (
+        "Making images admin-only (visibility/deletion) hides operator "
+        "images from tenants; check public image consumers first.",
+        "Restricting delete_image to admin can block image lifecycle "
+        "cleanup run by automation.",
+    ),
+    "nova": (
+        "Restricting server actions to admin can break tenant self-service "
+        "and lifecycle operations such as resize and rebuild.",
+        "Admin-only visibility rules can hide instances an operator must still manage.",
+    ),
 }
 
 
-def advisories_for(app: str, policy_text: str) -> list[str]:
-    """Return one impact note per rule the policy text defines and the table knows."""
-    try:
-        rules = yaml.safe_load(policy_text)
-    except yaml.YAMLError:
-        return []
-    if not isinstance(rules, dict):
-        return []
-    known = RULE_IMPACT.get(app, {})
-    notes: list[str] = []
-    for rule in rules:
-        impact = known.get(str(rule))
-        if impact is None:
-            continue
-        note = f"{rule}: affects {impact}"
-        if note not in notes:
-            notes.append(note)
-    return notes
+def advisories_for(service: str) -> tuple[str, ...]:
+    """Return the advisory lines for a service alias or application name."""
+    return _ADVISORIES.get(resolve_service(service), ())
+
+
+def print_advisories(console: "Console", service: str) -> None:
+    """Print the advisory lines for a service, if any."""
+    for line in advisories_for(service):
+        console.print(f"[yellow]advisory:[/yellow] {line}")

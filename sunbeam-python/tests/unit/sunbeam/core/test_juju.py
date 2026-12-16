@@ -432,12 +432,8 @@ def test_charm_refresh_without_trust_does_not_call_juju_trust(jhelper, juju):
     juju.trust.assert_not_called()
 
 
-_MISSING_CONFIG_MSG = (
-    'ERROR new resource "config-override" was missing, please provide it via --resource'
-)
-_MISSING_BOTH_MSG = (
-    _MISSING_CONFIG_MSG + "\n" + 'ERROR new resource "policy-override" was missing, '
-    "please provide it via --resource"
+_MISSING_POLICY_MSG = (
+    'ERROR new resource "policy-override" was missing, please provide it via --resource'
 )
 
 
@@ -456,7 +452,7 @@ def test_charm_refresh_supplies_empty_resource_when_missing(jhelper, juju):
     def _refresh(app, **kwargs):
         if len(calls) == 0:
             calls.append(kwargs)
-            raise jubilant.CLIError(1, "refresh app", stderr=_MISSING_CONFIG_MSG)
+            raise jubilant.CLIError(1, "refresh app", stderr=_MISSING_POLICY_MSG)
         _capture_resources(calls, captured, kwargs)
 
     juju.refresh.side_effect = _refresh
@@ -464,28 +460,31 @@ def test_charm_refresh_supplies_empty_resource_when_missing(jhelper, juju):
     jhelper.charm_refresh("app", "test-model")
 
     assert "resources" not in calls[0]
-    assert set(calls[1]["resources"]) == {"config-override"}
-    assert captured == {"override.conf": ""}
+    assert set(calls[1]["resources"]) == {"policy-override"}
+    assert captured == {"override.yaml": ""}
 
-
-def test_charm_refresh_supplies_all_missing_resources(jhelper, juju):
-    """Both halves missing: both supplied empty, with the declared filenames."""
+def test_charm_refresh_supplies_only_known_resources(jhelper, juju):
+    """Only the known override resource is supplied; unknown ones are ignored."""
     juju.cli.return_value = json.dumps({"resources": []})
     calls = []
     captured = {}
+    stderr = (
+        _MISSING_POLICY_MSG + "\n" + 'ERROR new resource "custom-theme" was '
+        "missing, please provide it via --resource"
+    )
 
     def _refresh(app, **kwargs):
         if len(calls) == 0:
             calls.append(kwargs)
-            raise jubilant.CLIError(1, "refresh app", stderr=_MISSING_BOTH_MSG)
+            raise jubilant.CLIError(1, "refresh app", stderr=stderr)
         _capture_resources(calls, captured, kwargs)
 
     juju.refresh.side_effect = _refresh
 
     jhelper.charm_refresh("app", "test-model")
 
-    assert set(calls[1]["resources"]) == {"config-override", "policy-override"}
-    assert captured == {"override.conf": "", "override.yaml": ""}
+    assert set(calls[1]["resources"]) == {"policy-override"}
+    assert captured == {"override.yaml": ""}
 
 
 def test_charm_refresh_does_not_look_up_resources(jhelper, juju):
@@ -504,10 +503,10 @@ def test_charm_refresh_does_not_look_up_resources(jhelper, juju):
 def test_charm_refresh_never_supplies_attached_resource(jhelper, juju):
     """Sharp guard: an attached resource is never passed, even if demanded."""
     juju.cli.return_value = json.dumps(
-        {"resources": [{"name": "config-override", "type": "file"}]}
+        {"resources": [{"name": "policy-override", "type": "file"}]}
     )
     juju.refresh.side_effect = jubilant.CLIError(
-        1, "refresh app", stderr=_MISSING_CONFIG_MSG
+        1, "refresh app", stderr=_MISSING_POLICY_MSG
     )
 
     with pytest.raises(jubilant.CLIError):
@@ -561,7 +560,7 @@ def test_charm_refresh_lookup_failure_does_not_mask_juju_error(jhelper, juju):
     """Unusable resource listing: juju's error surfaces, nothing passed."""
     juju.cli.side_effect = json.JSONDecodeError("Expecting value", "", 0)
     juju.refresh.side_effect = jubilant.CLIError(
-        1, "refresh app", stderr=_MISSING_CONFIG_MSG
+        1, "refresh app", stderr=_MISSING_POLICY_MSG
     )
 
     with pytest.raises(jubilant.CLIError, match="was missing"):

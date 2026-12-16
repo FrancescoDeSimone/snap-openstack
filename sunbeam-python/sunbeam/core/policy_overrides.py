@@ -1,18 +1,19 @@
 # SPDX-FileCopyrightText: 2026 - Canonical Ltd
 # SPDX-License-Identifier: Apache-2.0
+"""Helpers to manage per-service oslo.policy overrides.
 
-"""Helpers to manage per-service config and policy overrides.
+A policy override lets operators inject an oslo.policy YAML file into an
+OpenStack service charm.  The file travels as the ``policy-override`` juju
+file resource attached with ``juju attach-resource``; an attached resource
+can never be detached, so an EMPTY file means "no override".  The content is
+also stored in the cluster database because a resource's bytes cannot be
+downloaded back through juju.
 
-Service overrides let operators inject an INI config file (and an optional
-oslo.policy YAML) into an OpenStack service charm. The files travel as juju
-file resources (``config-override`` / ``policy-override``) attached with
-``juju attach-resource``; an attached resource can never be detached, so an
-EMPTY file means "no override". The content is also stored in the cluster
-database because a resource's bytes cannot be downloaded back through juju.
-
-An override is validated on the unit before it is attached, so content the
-service rejects never reaches the charm: it stays stored, and the cluster
-database is the only copy until it is fixed or removed.
+An override is validated on the unit before it is stored and attached, so
+content the service rejects never reaches the cluster database or the charm.
+A stored record is the desired state; the cluster database is also the only
+copy of the content because resource bytes cannot be downloaded back through
+juju.
 """
 
 import datetime
@@ -29,8 +30,6 @@ import jubilant
 from sunbeam.clusterd.service import ConfigItemNotFoundException
 from sunbeam.core.common import read_config, update_config
 from sunbeam.core.juju import (
-    CONFIG_OVERRIDE_FILENAME,
-    CONFIG_OVERRIDE_RESOURCE,
     POLICY_OVERRIDE_FILENAME,
     POLICY_OVERRIDE_RESOURCE,
     ActionFailedException,
@@ -40,7 +39,6 @@ from sunbeam.core.juju import (
     JujuWaitException,
 )
 from sunbeam.core.openstack import OPENSTACK_MODEL
-from sunbeam.core.service_names import display_name
 from sunbeam.errors import SunbeamException
 
 if TYPE_CHECKING:
@@ -50,13 +48,14 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
-# Cluster database config item holding the stored overrides for the deployment.
+# Cluster database config item holding the stored overrides.  The key keeps
+# its historical literal (spec decision); records no longer carry a config half.
 CONFIG_FILE_OVERRIDES_KEY = "ConfigFileOverrides"
 
 # Charm actions used to validate/apply/fetch overrides on a deployed unit.
-VALIDATE_OVERRIDES_ACTION = "validate-config-overrides"
-APPLY_OVERRIDES_ACTION = "apply-config-overrides"
-GET_OVERRIDES_ACTION = "get-config-overrides"
+VALIDATE_OVERRIDES_ACTION = "validate-policy-overrides"
+APPLY_OVERRIDES_ACTION = "apply-policy-overrides"
+GET_OVERRIDES_ACTION = "get-policy-overrides"
 
 # Seconds to wait for a unit to settle after a resource change.  Attaching a
 # resource recreates the unit pod, so the apply action waits for the charm to
@@ -65,7 +64,7 @@ APPLY_SETTLE_TIMEOUT = 300
 
 
 class ConfigOverridesError(SunbeamException):
-    """Raised for any service override related error."""
+    """Raised for any policy override related error."""
 
 
 @dataclass
@@ -73,19 +72,19 @@ class ValidationResult:
     """Parsed result of an override charm action."""
 
     valid: bool
+    summary: str = ""
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     checks: dict[str, Any] = field(default_factory=dict)
-    summary: str = ""
     details: dict[str, Any] = field(default_factory=dict)
+    log: str = ""
 
 
-def content_sha256(config: str | None, policy: str | None) -> str:
+def content_sha256(policy: str | None) -> str:
     """Return a stable hex digest of the stored override content."""
     digest = hashlib.sha256()
-    for text in (config, policy):
-        digest.update((text or "").encode())
-        digest.update(b"\0")
+    digest.update((policy or "").encode())
+    digest.update(b"\0")
     return digest.hexdigest()
 
 
@@ -117,9 +116,7 @@ def get_override(client, app: str) -> dict:
     """Return the stored record for an application, raising when absent."""
     overrides = read_overrides(client)
     if app not in overrides:
-        raise ConfigOverridesError(
-            f"no service override stored for application {app!r}"
-        )
+        raise ConfigOverridesError(f"no policy override stored for application {app!r}")
     return overrides[app]
 
 
@@ -130,44 +127,20 @@ def set_override(client, app: str, record: dict) -> None:
     write_overrides(client, overrides)
 
 
-def set_override_half(client, app: str, half: str, text: str | None) -> dict:
-    """Replace one half of the stored override, keeping the other half.
-
-    :raises ValueError: for a half that is not ``config`` or ``policy``.
-    """
-    if half not in ("config", "policy"):
-        raise ValueError(f"unknown override half {half!r}")
-    stored = read_overrides(client)
-    record = stored.get(app, {})
-    config = text if half == "config" else record.get("config")
-    policy = text if half == "policy" else record.get("policy")
-    new_record = make_record(config, policy)
-    if config is None and policy is None:
-        if app in stored:
-            remove_override(client, app)
-    else:
-        set_override(client, app, new_record)
-    return new_record
-
-
 def remove_override(client, app: str) -> None:
     """Delete the stored record for an application."""
     overrides = read_overrides(client)
     if app not in overrides:
-        raise ConfigOverridesError(
-            f"no service override stored for application {app!r}"
-        )
+        raise ConfigOverridesError(f"no policy override stored for application {app!r}")
     del overrides[app]
     write_overrides(client, overrides)
 
 
-def make_record(config: str | None, policy: str | None) -> dict:
-    """Build a new (disabled) store record for an application."""
+def make_record(policy: str | None) -> dict:
+    """Build a new store record for an application."""
     return {
-        "config": config,
         "policy": policy,
-        "sha256": content_sha256(config, policy),
-        "enabled": False,
+        "sha256": content_sha256(policy),
         "added_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
@@ -206,11 +179,12 @@ def parse_validation_result(results: dict) -> ValidationResult:
     """Parse the action results into a :class:`ValidationResult`."""
     return ValidationResult(
         valid=_coerce_bool(results.get("valid")),
+        summary=str(results.get("summary") or ""),
         errors=_parse_json_list(results.get("errors")),
         warnings=_parse_json_list(results.get("warnings")),
         checks=_parse_json_dict(results.get("checks")),
-        summary=str(results.get("summary") or ""),
         details=_parse_json_dict(results.get("details")),
+        log=str(results.get("log") or ""),
     )
 
 
@@ -238,64 +212,48 @@ def _declared_resources(jhelper: JujuHelper, app: str, model: str) -> set[str]:
     return {str(r.get("name", "")) for r in resources}
 
 
-def _require_resource(resources: set[str], app: str, resource: str) -> None:
-    if resource not in resources:
+def _require_resource(resources: set[str], app: str) -> None:
+    if POLICY_OVERRIDE_RESOURCE not in resources:
         raise ConfigOverridesError(
             f"charm deployed for application {app!r} does not declare the "
-            f"{resource!r} resource; refresh to a charm revision that "
-            "supports service overrides"
+            f"{POLICY_OVERRIDE_RESOURCE!r} resource; refresh to a charm "
+            "revision that supports policy overrides"
         )
 
 
 def check_charm_support(
     jhelper: JujuHelper,
     app: str,
-    policy: bool = False,
     model: str = OPENSTACK_MODEL,
 ) -> None:
-    """Ensure the deployed charm declares the override resources.
-
-    :param policy: also require the policy override resource.
-    """
+    """Ensure the deployed charm declares the policy override resource."""
     resources = _declared_resources(jhelper, app, model)
-    _require_resource(resources, app, CONFIG_OVERRIDE_RESOURCE)
-    if policy:
-        _require_resource(resources, app, POLICY_OVERRIDE_RESOURCE)
+    _require_resource(resources, app)
 
 
 def attach_overrides(
     jhelper: JujuHelper,
     app: str,
-    config: str | None,
     policy: str | None,
     model: str = OPENSTACK_MODEL,
 ) -> None:
-    """Attach the override content to the application's juju resources.
+    """Attach the override content to the application's juju resource.
 
-    The whole override is replaced: a half left out is attached as an EMPTY
-    file, which the charm reads as "no override". The policy resource is only
-    used when the charm declares it.
+    The whole override is replaced: an absent content is attached as an EMPTY
+    file, which the charm reads as "no override".
     """
     resources = _declared_resources(jhelper, app, model)
-    _require_resource(resources, app, CONFIG_OVERRIDE_RESOURCE)
-    if policy is not None:
-        _require_resource(resources, app, POLICY_OVERRIDE_RESOURCE)
+    _require_resource(resources, app)
     with tempfile.TemporaryDirectory() as tmp:
-        tmpdir = Path(tmp)
-
-        def _attach(resource: str, filename: str, text: str | None) -> None:
-            path = tmpdir / filename
-            path.write_text(text or "")
-            try:
-                jhelper.attach_resource(app, model, resource, str(path))
-            except jubilant.CLIError as e:
-                raise ConfigOverridesError(
-                    f"could not attach the {resource} resource to {app!r}: {e}"
-                ) from e
-
-        _attach(CONFIG_OVERRIDE_RESOURCE, CONFIG_OVERRIDE_FILENAME, config)
-        if policy is not None or POLICY_OVERRIDE_RESOURCE in resources:
-            _attach(POLICY_OVERRIDE_RESOURCE, POLICY_OVERRIDE_FILENAME, policy)
+        path = Path(tmp) / POLICY_OVERRIDE_FILENAME
+        path.write_text(policy or "")
+        try:
+            jhelper.attach_resource(app, model, POLICY_OVERRIDE_RESOURCE, str(path))
+        except jubilant.CLIError as e:
+            raise ConfigOverridesError(
+                f"could not attach the {POLICY_OVERRIDE_RESOURCE} resource to "
+                f"{app!r}: {e}"
+            ) from e
 
 
 def _run_override_action(
@@ -373,7 +331,7 @@ def apply_overrides(
     app: str,
     model: str = OPENSTACK_MODEL,
 ) -> ValidationResult:
-    """Apply the attached override resources via the charm's apply action.
+    """Apply the attached override resource via the charm's apply action.
 
     Attaching a resource recreates the unit pod and restarts the workload,
     so the application is waited for before the action runs: the charm has
@@ -407,10 +365,10 @@ def get_applied_overrides(
     return _parse_json_list(results.get("applied"))
 
 
-def validate_enabled_overrides(
+def validate_stored_overrides(
     deployment: "Deployment",
 ) -> list[tuple[str, list[str]]]:
-    """Re-validate every enabled override against the deployed services.
+    """Re-validate every stored override against the deployed services.
 
     Enabling or disabling a feature, or resizing the deployment, changes the
     configuration and policy the services run with, which can invalidate an
@@ -418,7 +376,7 @@ def validate_enabled_overrides(
     stored overrides honest instead of leaving a charm in blocked state.
 
     :returns: one (application, errors) entry per override that no longer
-              validates; empty when every enabled override is still valid.
+              validates; empty when every stored override is still valid.
     """
     client = deployment.get_client()
     overrides = read_overrides(client)
@@ -426,17 +384,15 @@ def validate_enabled_overrides(
     failures: list[tuple[str, list[str]]] = []
     for app in sorted(overrides):
         record = overrides[app]
-        if not record.get("enabled"):
+        content = record.get("policy")
+        if not content:
             continue
         errors: list[str] = []
-        for content in (record.get("config"), record.get("policy")):
-            if not content:
-                continue
-            try:
-                result = validate_overrides(jhelper, app, content)
-            except (ConfigOverridesError, JujuException) as e:
-                errors.append(str(e))
-                continue
+        try:
+            result = validate_overrides(jhelper, app, content)
+        except (ConfigOverridesError, JujuException) as e:
+            errors.append(str(e))
+        else:
             if not result.valid:
                 errors.extend(
                     result.errors or [result.summary or "override no longer valid"]
@@ -449,7 +405,7 @@ def validate_enabled_overrides(
 def check_stale_overrides(
     deployment: "Deployment", console: "Console", *, fail: bool
 ) -> None:
-    """Check every enabled override against the deployed services.
+    """Check every stored override against the deployed services.
 
     Used around a change that can invalidate overrides (enabling a feature,
     resizing the deployment): such a change alters the configuration and
@@ -462,20 +418,20 @@ def check_stale_overrides(
     :raises ConfigOverridesError: naming the applications that failed, when
         ``fail`` is set.
     """
-    failures = validate_enabled_overrides(deployment)
+    failures = validate_stored_overrides(deployment)
     if not failures:
         return
     if fail:
         for app, errors in failures:
             console.print(f"[red]error:[/red] {app}: {'; '.join(errors)}")
         raise ConfigOverridesError(
-            "service override validation failed for "
+            "policy override validation failed for "
             + ", ".join(app for app, _ in failures)
         )
     for app, errors in failures:
         console.print(
-            f"[yellow]warning:[/yellow] service override for {display_name(app)} no "
+            f"[yellow]warning:[/yellow] policy override for {app} no "
             f"longer validates: {'; '.join(errors)}\n"
-            f"Inspect it with `sunbeam cluster config show {display_name(app)}` or "
-            f"`sunbeam cluster policy show {display_name(app)}` and fix or clear it."
+            f"Inspect it with `sunbeam cluster policy show {app}` and "
+            f"fix or clear it."
         )

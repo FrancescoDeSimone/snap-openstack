@@ -44,12 +44,9 @@ OWNER_TAG_PREFIX = "user-"
 
 MODEL_DELAY = 10
 
-CONFIG_OVERRIDE_RESOURCE = "config-override"
-CONFIG_OVERRIDE_FILENAME = "override.conf"
 POLICY_OVERRIDE_RESOURCE = "policy-override"
 POLICY_OVERRIDE_FILENAME = "override.yaml"
 OVERRIDE_RESOURCE_FILENAMES = {
-    CONFIG_OVERRIDE_RESOURCE: CONFIG_OVERRIDE_FILENAME,
     POLICY_OVERRIDE_RESOURCE: POLICY_OVERRIDE_FILENAME,
 }
 _MISSING_RESOURCE_MARKER = 'new resource "{}" was missing'
@@ -1987,9 +1984,10 @@ class JujuHelper:
                     missing = _missing_override_resources(e) - resources.keys()
                     if not missing:
                         raise
-                    # Filter out what the operator attached with the
-                    # ``attach-overrides`` action: ``juju refresh
-                    # --resource`` would overwrite that live override. The
+                    # Filter out a resource the operator already attached
+                    # (``attach-resource`` / the ``policy-override``
+                    # resource): ``juju refresh --resource`` would overwrite
+                    # that live override. The
                     # lookup runs only for a refresh juju refused over one
                     # of these resources, so a charm that declares none --
                     # or one refused over anything else -- is never asked

@@ -12,13 +12,15 @@ import pytest
 from rich.console import Console
 
 from sunbeam.clusterd.service import ConfigItemNotFoundException
-from sunbeam.core import config_overrides as co
+from sunbeam.core import policy_overrides as po
 from sunbeam.core.juju import (
     ActionFailedException,
     ApplicationNotFoundException,
     JujuException,
     JujuWaitException,
 )
+
+SAMPLE_POLICY = "get_image: role:admin\n"
 
 
 class FakeCluster:
@@ -44,126 +46,83 @@ def client():
     return FakeClient()
 
 
-SAMPLE_CONFIG = "[glance]\nfoo = bar\n"
-SAMPLE_POLICY = "policy: enabled\n"
-
-
 class TestContentSha:
-    def test_stable_and_covers_both_halves(self):
-        base = co.content_sha256(SAMPLE_CONFIG, SAMPLE_POLICY)
-        assert base != co.content_sha256(SAMPLE_CONFIG, None)
-        assert base != co.content_sha256(SAMPLE_CONFIG, SAMPLE_POLICY + "\n")
+    def test_differs_on_content(self):
+        base = po.content_sha256(SAMPLE_POLICY)
+        assert base != po.content_sha256(SAMPLE_POLICY + "\n")
+        assert po.content_sha256(None) != base
 
     def test_matches_manual_digest(self):
         digest = hashlib.sha256()
-        digest.update(SAMPLE_CONFIG.encode())
-        digest.update(b"\0")
         digest.update(SAMPLE_POLICY.encode())
         digest.update(b"\0")
-        assert co.content_sha256(SAMPLE_CONFIG, SAMPLE_POLICY) == digest.hexdigest()
+        assert po.content_sha256(SAMPLE_POLICY) == digest.hexdigest()
 
 
 class TestStore:
     def test_read_overrides_missing(self, client):
-        assert co.read_overrides(client) == {}
+        assert po.read_overrides(client) == {}
 
     def test_read_overrides_unparseable(self, client):
         """A store value nothing can read must not break every command."""
         with patch(
-            "sunbeam.core.config_overrides.read_config", side_effect=ValueError("x")
+            "sunbeam.core.policy_overrides.read_config", side_effect=ValueError("x")
         ):
-            assert co.read_overrides(client) == {}
+            assert po.read_overrides(client) == {}
 
     def test_read_overrides_not_a_mapping(self, client):
         for value in ({"overrides": ["nope"]}, ["nope"]):
-            with patch("sunbeam.core.config_overrides.read_config", return_value=value):
-                assert co.read_overrides(client) == {}
+            with patch("sunbeam.core.policy_overrides.read_config", return_value=value):
+                assert po.read_overrides(client) == {}
 
     def test_set_get_remove(self, client):
-        record = co.make_record(SAMPLE_CONFIG, None)
-        co.set_override(client, "glance", record)
+        record = po.make_record(SAMPLE_POLICY)
+        po.set_override(client, "glance", record)
 
-        assert co.get_override(client, "glance") == record
-        assert list(co.read_overrides(client)) == ["glance"]
+        assert po.get_override(client, "glance") == record
+        assert list(po.read_overrides(client)) == ["glance"]
 
-        co.remove_override(client, "glance")
-        assert co.read_overrides(client) == {}
+        po.remove_override(client, "glance")
+        assert po.read_overrides(client) == {}
 
     def test_get_missing_raises(self, client):
-        with pytest.raises(co.ConfigOverridesError, match="no service override"):
-            co.get_override(client, "glance")
+        with pytest.raises(po.ConfigOverridesError, match="no policy override"):
+            po.get_override(client, "glance")
 
     def test_remove_missing_raises(self, client):
-        with pytest.raises(co.ConfigOverridesError, match="no service override"):
-            co.remove_override(client, "glance")
-
-    def test_set_override_half_replaces_one_half(self, client):
-        co.set_override(client, "glance", co.make_record(SAMPLE_CONFIG, SAMPLE_POLICY))
-
-        record = co.set_override_half(client, "glance", "policy", "policy: new\n")
-
-        assert record["config"] == SAMPLE_CONFIG
-        assert record["policy"] == "policy: new\n"
-        assert record["enabled"] is False
-        assert co.read_overrides(client)["glance"] == record
-
-    def test_set_override_half_adds_missing_record(self, client):
-        record = co.set_override_half(client, "glance", "config", SAMPLE_CONFIG)
-
-        assert record["config"] == SAMPLE_CONFIG
-        assert record["policy"] is None
-        assert co.get_override(client, "glance")["config"] == SAMPLE_CONFIG
-
-    def test_set_override_half_clearing_last_half_drops_record(self, client):
-        co.set_override(client, "glance", co.make_record(None, SAMPLE_POLICY))
-
-        record = co.set_override_half(client, "glance", "policy", None)
-
-        assert record["config"] is None
-        assert record["policy"] is None
-        assert co.read_overrides(client) == {}
-        assert client.cluster.store[co.CONFIG_FILE_OVERRIDES_KEY] == json.dumps(
-            {"overrides": {}}
-        )
-
-    def test_set_override_half_unknown_half(self, client):
-        with pytest.raises(ValueError, match="unknown override half"):
-            co.set_override_half(client, "glance", "other", SAMPLE_CONFIG)
+        with pytest.raises(po.ConfigOverridesError, match="no policy override"):
+            po.remove_override(client, "glance")
 
     def test_make_record_policy_only(self):
-        record = co.make_record(None, SAMPLE_POLICY)
-        assert record["config"] is None
+        record = po.make_record(SAMPLE_POLICY)
+        assert "config" not in record
         assert record["policy"] == SAMPLE_POLICY
+        assert "enabled" not in record
 
 
 class TestValidationResult:
     def test_parse_validation_result(self):
-        result = co.parse_validation_result(
+        result = po.parse_validation_result(
             {
                 "valid": "true",
+                "summary": "all good",
                 "errors": "[]",
                 "warnings": '["w1"]',
-                "checks": '{"ini": true}',
+                "checks": '{"syntax": true}',
+                "details": '{"rules": 3}',
+                "log": "some log",
             }
         )
         assert result.valid is True
+        assert result.summary == "all good"
         assert result.errors == []
         assert result.warnings == ["w1"]
-        assert result.checks == {"ini": True}
-
-    def test_parse_validation_result_summary_and_details(self):
-        result = co.parse_validation_result(
-            {
-                "valid": "true",
-                "summary": "configuration overrides are valid: policy=ok",
-                "details": '{"policy": {"status": "ok"}}',
-            }
-        )
-        assert result.summary == "configuration overrides are valid: policy=ok"
-        assert result.details == {"policy": {"status": "ok"}}
+        assert result.checks == {"syntax": True}
+        assert result.details == {"rules": 3}
+        assert result.log == "some log"
 
     def test_parse_validation_result_invalid(self):
-        result = co.parse_validation_result(
+        result = po.parse_validation_result(
             {
                 "valid": False,
                 "errors": '["bad"]',
@@ -175,12 +134,13 @@ class TestValidationResult:
         assert result.errors == ["bad"]
         assert result.warnings == []
         assert result.checks == {}
+        assert result.summary == ""
 
 
 def _mock_jhelper():
     jhelper = Mock()
     jhelper.get_application_resources.return_value = [
-        {"name": "config-override", "type": "file"},
+        {"name": "policy-override", "type": "file"},
     ]
     jhelper.get_leader_unit.return_value = "glance/0"
     jhelper.run_action.return_value = {
@@ -196,17 +156,17 @@ class TestValidateOverrides:
     def test_validate_overrides(self):
         jhelper = _mock_jhelper()
 
-        result = co.validate_overrides(jhelper, "glance", "value")
+        result = po.validate_overrides(jhelper, "glance", "value")
 
         assert result.valid is True
         jhelper.get_application_resources.assert_called_once_with(
-            "glance", co.OPENSTACK_MODEL
+            "glance", po.OPENSTACK_MODEL
         )
-        jhelper.get_leader_unit.assert_called_once_with("glance", co.OPENSTACK_MODEL)
+        jhelper.get_leader_unit.assert_called_once_with("glance", po.OPENSTACK_MODEL)
         jhelper.run_action.assert_called_once_with(
             "glance/0",
-            co.OPENSTACK_MODEL,
-            "validate-config-overrides",
+            po.OPENSTACK_MODEL,
+            "validate-policy-overrides",
             {"content": "value"},
         )
 
@@ -215,19 +175,19 @@ class TestValidateOverrides:
         jhelper = _mock_jhelper()
         jhelper.run_action.side_effect = ActionFailedException(
             "task error: Task 812: status 'failed', return code 0, "
-            "details: Message: not a known option",
+            "details: Message: not a known rule",
             results={
                 "valid": "false",
-                "errors": '["DEFAULT/nope is not a known option"]',
+                "errors": '["get_nope is not a known rule"]',
                 "warnings": "[]",
                 "checks": '{"schema": "failed"}',
             },
         )
 
-        result = co.validate_overrides(jhelper, "glance", "value")
+        result = po.validate_overrides(jhelper, "glance", "value")
 
         assert result.valid is False
-        assert result.errors == ["DEFAULT/nope is not a known option"]
+        assert result.errors == ["get_nope is not a known rule"]
         assert result.checks == {"schema": "failed"}
 
     def test_validate_overrides_failed_action_without_verdict_raises(self):
@@ -238,29 +198,32 @@ class TestValidateOverrides:
         )
 
         with pytest.raises(ActionFailedException, match="exit status 1"):
-            co.validate_overrides(jhelper, "glance", "value")
+            po.validate_overrides(jhelper, "glance", "value")
 
     def test_validate_overrides_charm_unsupported(self):
         jhelper = _mock_jhelper()
         jhelper.get_application_resources.return_value = []
 
-        with pytest.raises(co.ConfigOverridesError, match="config-override"):
-            co.validate_overrides(jhelper, "glance", "value")
+        with pytest.raises(po.ConfigOverridesError, match="policy-override"):
+            po.validate_overrides(jhelper, "glance", "value")
         jhelper.run_action.assert_not_called()
 
     def test_validate_overrides_app_not_deployed(self):
         jhelper = _mock_jhelper()
         jhelper.get_application_resources.side_effect = JujuException("gone")
 
-        with pytest.raises(co.ConfigOverridesError, match="not deployed"):
-            co.validate_overrides(jhelper, "glance", "value")
+        with pytest.raises(po.ConfigOverridesError, match="not deployed"):
+            po.validate_overrides(jhelper, "glance", "value")
         jhelper.run_action.assert_not_called()
 
     def test_check_charm_support_names_missing_resource(self):
         jhelper = _mock_jhelper()
+        jhelper.get_application_resources.return_value = [
+            {"name": "custom-theme", "type": "file"},
+        ]
 
-        with pytest.raises(co.ConfigOverridesError, match="policy-override"):
-            co.check_charm_support(jhelper, "glance", policy=True)
+        with pytest.raises(po.ConfigOverridesError, match="policy-override"):
+            po.check_charm_support(jhelper, "glance")
 
     def test_check_charm_support_missing_application(self):
         """``juju resources`` reports a missing app like a charm without them."""
@@ -270,8 +233,8 @@ class TestValidateOverrides:
         )
         jhelper.get_application.side_effect = ApplicationNotFoundException("gone")
 
-        with pytest.raises(co.ConfigOverridesError, match="is not deployed in model"):
-            co.check_charm_support(jhelper, "nope")
+        with pytest.raises(po.ConfigOverridesError, match="is not deployed in model"):
+            po.check_charm_support(jhelper, "nope")
 
     def test_check_charm_support_without_resources_listing(self):
         """A charm that declares no resources prints nothing, not JSON."""
@@ -280,26 +243,26 @@ class TestValidateOverrides:
             "Expecting value", "", 0
         )
 
-        with pytest.raises(co.ConfigOverridesError, match="config-override"):
-            co.check_charm_support(jhelper, "glance")
+        with pytest.raises(po.ConfigOverridesError, match="policy-override"):
+            po.check_charm_support(jhelper, "glance")
 
     def test_validate_overrides_action_missing(self):
         """A unit without the action cannot judge the override: say so."""
         jhelper = _mock_jhelper()
         jhelper.run_action.side_effect = ValueError(
-            "action 'validate-config-overrides' not defined or unit "
+            "action 'validate-policy-overrides' not defined or unit "
             "'glance/0' not found"
         )
 
-        with pytest.raises(co.ConfigOverridesError, match="not defined"):
-            co.validate_overrides(jhelper, "glance", "value")
+        with pytest.raises(po.ConfigOverridesError, match="not defined"):
+            po.validate_overrides(jhelper, "glance", "value")
 
     def test_validate_overrides_action_timeout(self):
         jhelper = _mock_jhelper()
         jhelper.run_action.side_effect = TimeoutError("timed out waiting for action")
 
-        with pytest.raises(co.ConfigOverridesError, match="did not finish in time"):
-            co.validate_overrides(jhelper, "glance", "value")
+        with pytest.raises(po.ConfigOverridesError, match="did not finish in time"):
+            po.validate_overrides(jhelper, "glance", "value")
 
 
 class TestGetAppliedOverrides:
@@ -307,36 +270,36 @@ class TestGetAppliedOverrides:
         jhelper = _mock_jhelper()
         jhelper.run_action.return_value = {"applied": '["glance.conf"]'}
 
-        applied = co.get_applied_overrides(jhelper, "glance")
+        applied = po.get_applied_overrides(jhelper, "glance")
 
         assert applied == ["glance.conf"]
         jhelper.run_action.assert_called_once_with(
-            "glance/0", co.OPENSTACK_MODEL, "get-config-overrides", {}
+            "glance/0", po.OPENSTACK_MODEL, "get-policy-overrides", {}
         )
 
     def test_get_applied_overrides_without_action(self):
         jhelper = _mock_jhelper()
         jhelper.run_action.return_value = {}
 
-        assert co.get_applied_overrides(jhelper, "glance") == []
+        assert po.get_applied_overrides(jhelper, "glance") == []
 
 
 class TestApplyOverrides:
     def test_apply_overrides(self):
         jhelper = _mock_jhelper()
 
-        result = co.apply_overrides(jhelper, "glance")
+        result = po.apply_overrides(jhelper, "glance")
 
         assert result.valid is True
         jhelper.run_action.assert_called_once_with(
-            "glance/0", co.OPENSTACK_MODEL, "apply-config-overrides", {}
+            "glance/0", po.OPENSTACK_MODEL, "apply-policy-overrides", {}
         )
         jhelper.wait_until_desired_status.assert_called_once_with(
-            co.OPENSTACK_MODEL,
+            po.OPENSTACK_MODEL,
             ["glance"],
             status=["active", "blocked"],
             agent_status=["idle"],
-            timeout=co.APPLY_SETTLE_TIMEOUT,
+            timeout=po.APPLY_SETTLE_TIMEOUT,
         )
 
     def test_apply_overrides_verdict_from_failed_action_is_final(self):
@@ -349,11 +312,11 @@ class TestApplyOverrides:
                 "valid": "false",
                 "errors": '["bad value"]',
                 "warnings": "[]",
-                "checks": '{"schema": "failed"}',
+                "checks": "{}",
             },
         )
 
-        result = co.apply_overrides(jhelper, "glance")
+        result = po.apply_overrides(jhelper, "glance")
 
         assert result.valid is False
         assert result.errors == ["bad value"]
@@ -370,7 +333,7 @@ class TestApplyOverrides:
         }
         jhelper.wait_until_desired_status.side_effect = JujuWaitException("timeout")
 
-        result = co.apply_overrides(jhelper, "glance")
+        result = po.apply_overrides(jhelper, "glance")
 
         assert result.valid is False
         assert result.errors == ["bad value"]
@@ -384,7 +347,7 @@ class TestApplyOverrides:
         )
 
         with pytest.raises(ActionFailedException) as excinfo:
-            co.apply_overrides(jhelper, "glance")
+            po.apply_overrides(jhelper, "glance")
 
         assert str(excinfo.value) == (
             "task error: Task 671: status 'failed', return code 1, "
@@ -398,7 +361,6 @@ class TestAttachOverrides:
     def _jhelper(self):
         jhelper = Mock()
         jhelper.get_application_resources.return_value = [
-            {"name": "config-override", "type": "file"},
             {"name": "policy-override", "type": "file"},
         ]
         attached = {}
@@ -409,22 +371,26 @@ class TestAttachOverrides:
         jhelper.attach_resource.side_effect = _capture
         return jhelper, attached
 
-    def test_policy_half_skipped_without_resource(self):
+    def test_attaches_policy_content(self):
         jhelper, attached = self._jhelper()
-        jhelper.get_application_resources.return_value = [
-            {"name": "config-override", "type": "file"},
-        ]
 
-        co.attach_overrides(jhelper, "glance", SAMPLE_CONFIG, None)
+        po.attach_overrides(jhelper, "glance", SAMPLE_POLICY)
 
-        assert attached == {"config-override": ("override.conf", SAMPLE_CONFIG)}
+        assert attached == {"policy-override": ("override.yaml", SAMPLE_POLICY)}
 
-    def test_config_resource_required(self):
+    def test_attaches_empty_file_to_clear(self):
         jhelper, attached = self._jhelper()
+
+        po.attach_overrides(jhelper, "glance", None)
+
+        assert attached == {"policy-override": ("override.yaml", "")}
+
+    def test_policy_resource_required(self):
+        jhelper, _attached = self._jhelper()
         jhelper.get_application_resources.return_value = []
 
-        with pytest.raises(co.ConfigOverridesError, match="config-override"):
-            co.attach_overrides(jhelper, "glance", SAMPLE_CONFIG, None)
+        with pytest.raises(po.ConfigOverridesError, match="policy-override"):
+            po.attach_overrides(jhelper, "glance", SAMPLE_POLICY)
         jhelper.attach_resource.assert_not_called()
 
     def test_attach_failure_reported(self):
@@ -434,74 +400,57 @@ class TestAttachOverrides:
             1, ["juju", "attach-resource"], stderr="ERROR resource not found"
         )
 
-        with pytest.raises(co.ConfigOverridesError, match="could not attach"):
-            co.attach_overrides(jhelper, "glance", SAMPLE_CONFIG, None)
+        with pytest.raises(po.ConfigOverridesError, match="could not attach"):
+            po.attach_overrides(jhelper, "glance", SAMPLE_POLICY)
 
 
-class TestValidateEnabledOverrides:
+class TestValidateStoredOverrides:
     def _deployment(self, client):
         deployment = Mock()
         deployment.get_client.return_value = client
         deployment.juju_controller = "controller"
         return deployment
 
-    def _seed(self, client, app, enabled, config=SAMPLE_CONFIG, policy=None):
-        record = co.make_record(config, policy)
-        record["enabled"] = enabled
-        co.set_override(client, app, record)
+    def _seed(self, client, app, policy=SAMPLE_POLICY):
+        po.set_override(client, app, po.make_record(policy))
 
-    @patch("sunbeam.core.config_overrides.JujuHelper")
-    @patch("sunbeam.core.config_overrides.validate_overrides")
-    def test_skips_disabled_and_validates_enabled(self, validate, _jhelper, client):
-        self._seed(client, "glance", enabled=False)
-        self._seed(client, "keystone", enabled=True)
-        validate.return_value = co.ValidationResult(valid=True)
+    @patch("sunbeam.core.policy_overrides.JujuHelper")
+    @patch("sunbeam.core.policy_overrides.validate_overrides")
+    def test_validates_every_stored_override(self, validate, _jhelper, client):
+        self._seed(client, "glance")
+        self._seed(client, "keystone")
+        validate.return_value = po.ValidationResult(valid=True)
 
-        assert co.validate_enabled_overrides(self._deployment(client)) == []
-        assert [call.args[1] for call in validate.call_args_list] == ["keystone"]
-
-    @patch("sunbeam.core.config_overrides.JujuHelper")
-    @patch("sunbeam.core.config_overrides.validate_overrides")
-    def test_validates_each_stored_half(self, validate, _jhelper, client):
-        self._seed(
-            client,
+        assert po.validate_stored_overrides(self._deployment(client)) == []
+        assert [call.args[1] for call in validate.call_args_list] == [
             "glance",
-            enabled=True,
-            config=SAMPLE_CONFIG,
-            policy=SAMPLE_POLICY,
-        )
-        validate.return_value = co.ValidationResult(valid=True)
-
-        assert co.validate_enabled_overrides(self._deployment(client)) == []
-        assert [call.args[2] for call in validate.call_args_list] == [
-            SAMPLE_CONFIG,
-            SAMPLE_POLICY,
+            "keystone",
         ]
 
-    @patch("sunbeam.core.config_overrides.JujuHelper")
-    @patch("sunbeam.core.config_overrides.validate_overrides")
+    @patch("sunbeam.core.policy_overrides.JujuHelper")
+    @patch("sunbeam.core.policy_overrides.validate_overrides")
     def test_reports_service_errors(self, validate, _jhelper, client):
-        self._seed(client, "glance", enabled=True)
-        validate.return_value = co.ValidationResult(
+        self._seed(client, "glance")
+        validate.return_value = po.ValidationResult(
             valid=False, errors=["unknown policy rules: get_images"]
         )
 
-        failures = co.validate_enabled_overrides(self._deployment(client))
+        failures = po.validate_stored_overrides(self._deployment(client))
         assert failures == [("glance", ["unknown policy rules: get_images"])]
 
-    @patch("sunbeam.core.config_overrides.JujuHelper")
-    @patch("sunbeam.core.config_overrides.validate_overrides")
+    @patch("sunbeam.core.policy_overrides.JujuHelper")
+    @patch("sunbeam.core.policy_overrides.validate_overrides")
     def test_reports_action_failures(self, validate, _jhelper, client):
-        self._seed(client, "glance", enabled=True)
-        validate.side_effect = co.ConfigOverridesError("no leader unit")
+        self._seed(client, "glance")
+        validate.side_effect = po.ConfigOverridesError("no leader unit")
 
-        failures = co.validate_enabled_overrides(self._deployment(client))
+        failures = po.validate_stored_overrides(self._deployment(client))
         assert failures == [("glance", ["no leader unit"])]
 
-    @patch("sunbeam.core.config_overrides.JujuHelper")
-    @patch("sunbeam.core.config_overrides.validate_overrides")
+    @patch("sunbeam.core.policy_overrides.JujuHelper")
+    @patch("sunbeam.core.policy_overrides.validate_overrides")
     def test_empty_store_passes(self, validate, _jhelper, client):
-        assert co.validate_enabled_overrides(self._deployment(client)) == []
+        assert po.validate_stored_overrides(self._deployment(client)) == []
         validate.assert_not_called()
 
 
@@ -509,35 +458,32 @@ class TestCheckStaleOverrides:
     def _console(self) -> Console:
         return Console(file=StringIO(), force_terminal=False, width=200)
 
-    @patch("sunbeam.core.config_overrides.validate_enabled_overrides")
+    @patch("sunbeam.core.policy_overrides.validate_stored_overrides")
     def test_raises_before_the_change(self, validate):
         validate.return_value = [("glance", ["unknown policy rules: get_images"])]
         console = self._console()
 
-        with pytest.raises(
-            co.ConfigOverridesError, match="service override validation"
-        ):
-            co.check_stale_overrides(Mock(), console, fail=True)
+        with pytest.raises(po.ConfigOverridesError, match="glance"):
+            po.check_stale_overrides(Mock(), console, fail=True)
 
         assert "get_images" in console.file.getvalue()
 
-    @patch("sunbeam.core.config_overrides.validate_enabled_overrides")
+    @patch("sunbeam.core.policy_overrides.validate_stored_overrides")
     def test_warns_after_the_change(self, validate):
         validate.return_value = [("glance", ["unknown policy rules: get_images"])]
         console = self._console()
 
-        co.check_stale_overrides(Mock(), console, fail=False)
+        po.check_stale_overrides(Mock(), console, fail=False)
 
         output = console.file.getvalue()
         assert "no longer validates" in output
-        assert "sunbeam cluster config show image" in output
-        assert "sunbeam cluster policy show image" in output
+        assert "cluster policy show glance" in output
 
-    @patch("sunbeam.core.config_overrides.validate_enabled_overrides")
+    @patch("sunbeam.core.policy_overrides.validate_stored_overrides")
     def test_silent_when_everything_validates(self, validate):
         validate.return_value = []
         console = self._console()
 
-        co.check_stale_overrides(Mock(), console, fail=True)
+        po.check_stale_overrides(Mock(), console, fail=True)
 
         assert console.file.getvalue() == ""

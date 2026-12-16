@@ -10,9 +10,9 @@ from rich.console import Console
 from sunbeam.clusterd.client import Client
 from sunbeam.core.checks import JujuLoginCheck, run_preflight_checks
 from sunbeam.core.common import click_option_topology, run_plan
-from sunbeam.core.config_overrides import check_stale_overrides
 from sunbeam.core.deployment import Deployment
 from sunbeam.core.juju import JujuHelper
+from sunbeam.core.policy_overrides import check_stale_overrides
 from sunbeam.core.terraform import TerraformInitStep
 from sunbeam.steps.cinder_volume import DeployCinderVolumeApplicationStep
 from sunbeam.steps.microceph import (
@@ -74,7 +74,7 @@ def resize(
     jhelper = JujuHelper(deployment.juju_controller)
 
     # A resize changes the configuration the services run with; make sure the
-    # stored service overrides still validate before touching the cloud.
+    # stored policy overrides still validate before touching the cloud.
     check_stale_overrides(deployment, console, fail=True)
 
     plan: list = []
